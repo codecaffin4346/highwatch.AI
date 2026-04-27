@@ -1,6 +1,6 @@
-# Highwatch AI — RAG + Google Drive System
+# Highwatch AI — RAG + Google Drive
 
-> **Your personal ChatGPT over Google Drive.** Connect to Google Drive, fetch documents, process them into intelligent chunks, generate embeddings, and answer questions grounded in your documents — with source citations.
+Built for the Highwatch AI trial assignment. The idea is simple — connect to Google Drive, pull in your documents, chunk and embed them, and expose a `/ask` endpoint that answers questions directly from those docs using Gemini. No hallucinations, just answers grounded in what you've uploaded — with source file citations.
 
 ![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green?logo=fastapi)
@@ -67,17 +67,19 @@ highwatch-rag/
 
 ## Tech Stack
 
-| Layer | Technology | Why |
-|-------|-----------|-----|
-| **API** | FastAPI | Async, auto-docs, Pydantic validation |
-| **Drive** | google-api-python-client | Official Google SDK |
-| **PDF** | PyMuPDF (fitz) | Fastest, highest quality extraction |
-| **DOCX** | python-docx | Reliable Word doc parsing |
-| **Embeddings** | all-MiniLM-L6-v2 | 384-dim, fast, high accuracy |
-| **Vector Store** | FAISS (IndexFlatIP) | Efficient, no infrastructure needed |
-| **Metadata** | SQLite | Zero-config, file-based persistence |
-| **LLM** | Gemini 2.0 Flash | Free tier, fast, strong quality |
-| **Container** | Docker | Reproducible deployment |
+| Layer | Technology |
+|-------|------------|
+| API | FastAPI |
+| Drive | google-api-python-client |
+| PDF parsing | PyMuPDF |
+| DOCX parsing | python-docx |
+| Embeddings | all-MiniLM-L6-v2 (SentenceTransformers) |
+| Vector search | FAISS (IndexFlatIP) |
+| Metadata + sync state | SQLite |
+| LLM | Gemini 2.0 Flash |
+| Deployment | Docker |
+
+I went with FAISS over OpenSearch to keep it dependency-free — no separate service to run. SQLite handles chunk metadata and sync state. Gemini Flash is fast enough for this use case and has a generous free tier.
 
 ---
 
@@ -225,26 +227,18 @@ curl -X POST http://localhost:8000/ask \
 
 ---
 
-## Key Features
+## What's Inside
 
-### ✅ Must-Have (Implemented)
-- **Google Drive Integration** — OAuth2 and Service Account support
-- **Document Processing** — PDF, DOCX, and TXT extraction with text normalization
-- **End-to-End RAG** — Embed → Search → Generate with source citations
+The sync pipeline handles OAuth2 and service account auth, downloads files from Drive, and tracks what's already been processed using SQLite — so if you re-sync, it only touches files that actually changed (checked via `modifiedTime`).
 
-### 🚀 Strong Candidate (Implemented)
-- **Smart Chunking** — Recursive character splitting (paragraph → sentence → word) with overlap
-- **Relevant Answers** — Grounded in documents with confidence scoring
-- **Clean API Design** — Pydantic schemas, auto-generated OpenAPI docs
+Text extraction uses PyMuPDF for PDFs, python-docx for Word files, and handles encoding detection for plain text. Chunking is recursive — it tries to split on paragraphs first, then sentences, then words, so chunks stay semantically coherent rather than just cutting at a fixed character count. Each chunk carries metadata (doc_id, filename, source) for filtering later.
 
-### 🏆 Exceptional (Implemented)
-- **Incremental Sync** — Tracks `modifiedTime`, only re-processes changed documents
-- **Embedding Cache** — File + memory cache avoids re-computation on re-sync
-- **Metadata Filtering** — Filter search by filename, doc_id
-- **Async Pipeline** — FastAPI async endpoints with background task support
-- **Similarity Threshold** — Rejects low-confidence results to prevent hallucination
+Embeddings are generated with `all-MiniLM-L6-v2` (384-dim). Results are cached to disk so re-syncing the same document doesn't recompute embeddings unnecessarily.
 
----
+Search uses FAISS with inner product on L2-normalized vectors, which gives cosine similarity without the overhead. A similarity threshold (default 0.3) filters out weak matches before passing context to the LLM — this matters a lot for avoiding hallucinated answers.
+
+The LLM layer uses Gemini 2.0 Flash with a strict system prompt that forces it to only answer from the provided context and always cite sources. Responses come back as JSON with `answer`, `sources`, and `confidence` fields.
+
 
 ## Configuration Reference
 
@@ -286,38 +280,16 @@ make test-chunker
 
 ## How It Works
 
-1. **Sync** (`POST /sync-drive`)
-   - Connects to Google Drive via OAuth2 or Service Account
-   - Lists files with pagination, filtering supported MIME types
-   - Downloads PDFs/exports Google Docs as plain text
-   - Tracks sync state in SQLite for incremental updates
+Calling `POST /sync-drive` kicks off the pipeline. It authenticates with Google Drive, lists files matching supported MIME types (PDF, Google Docs, plain text, DOCX), and downloads them locally. Google Docs get exported as plain text via the export API. Each file's `modifiedTime` is stored in SQLite — on the next sync, anything that hasn't changed gets skipped entirely.
 
-2. **Process**
-   - Extracts text using PyMuPDF (PDF), python-docx (DOCX), or direct read (TXT)
-   - Cleans and normalizes text (encoding fixes, whitespace normalization)
-   - Splits into chunks using recursive character splitting with smart separators
-   - Attaches metadata: `doc_id`, `file_name`, `source`, `chunk_index`
+Once downloaded, files go through text extraction (PyMuPDF for PDFs, python-docx for Word) and then chunking. The chunker works recursively — double newlines first, then single newlines, then sentence boundaries, falling back to word splits if needed. Each chunk ends up around 2000 chars with 200-char overlap so context carries across boundaries.
 
-3. **Embed**
-   - Generates 384-dimensional embeddings via `all-MiniLM-L6-v2`
-   - Batch processing for efficiency
-   - File-based caching to avoid re-computation
+Embeddings are generated in batches with `all-MiniLM-L6-v2`. The vectors get L2-normalized before being added to a FAISS `IndexFlatIP` index, which turns dot product into cosine similarity. The index and chunk metadata are both persisted to disk, so restarting the server doesn't lose anything.
 
-4. **Store**
-   - Adds L2-normalized vectors to FAISS `IndexFlatIP` (cosine similarity)
-   - Stores chunk metadata in SQLite for filtering and retrieval
-   - Persists index to disk for restart recovery
-
-5. **Query** (`POST /ask`)
-   - Embeds the user's question
-   - Retrieves top-k similar chunks from FAISS
-   - Applies optional metadata filters (filename, doc_id)
-   - Filters by similarity threshold (default 0.3)
-   - Passes context + question to Gemini Flash
-   - Returns grounded answer with source citations
+On `POST /ask`, the query gets embedded the same way, FAISS returns the top-k closest chunks, and anything below the similarity threshold (0.3 by default) gets dropped before hitting the LLM. The remaining chunks are passed as context to Gemini Flash with a system prompt that tells it to only answer from what's provided and always name the source file. The response comes back as structured JSON.
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT — see [LICENSE](LICENSE).
